@@ -7,8 +7,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Laptop
+import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,6 +29,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
 import com.music.bitchord.connect.LanConnect
 import com.music.bitchord.connect.PairedDevice
+import com.music.bitchord.echo.EchoRelay
 import com.music.bitchord.ui.components.IosSwitch
 import com.music.bitchord.ui.components.PillTextField
 import com.music.bitchord.ui.icons.SfIcons
@@ -162,11 +165,93 @@ fun ConnectScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
         )
+
+        EchoRelaySettingsSection()
     }
 }
 
 /** The BitChord desktop app: its releases are on this page. */
 private const val PC_APP_URL = "https://github.com/TeamBitChord/BitChord-PC"
+
+@Composable
+private fun EchoRelaySettingsSection() {
+    val enabled by EchoRelay.enabled.collectAsStateWithLifecycle()
+    val savedUrl by EchoRelay.serverUrl.collectAsStateWithLifecycle()
+    val savedToken by EchoRelay.apiToken.collectAsStateWithLifecycle()
+    val devices by EchoRelay.devices.collectAsStateWithLifecycle()
+    val targetDeviceId by EchoRelay.targetDeviceId.collectAsStateWithLifecycle()
+    val statusText by EchoRelay.statusText.collectAsStateWithLifecycle()
+
+    var urlDraft by remember(savedUrl) { mutableStateOf(savedUrl) }
+    var tokenDraft by remember(savedToken) { mutableStateOf(savedToken) }
+
+    SettingsGroup(header = "Echo Stereo Relay") {
+        SettingsRow(
+            icon = Icons.Rounded.Speaker,
+            title = "Show Echo in Output Picker",
+            subtitle = if (enabled) statusText.ifBlank { "Ready" } else "Off",
+            trailing = {
+                IosSwitch(
+                    checked = enabled,
+                    onCheckedChange = { on -> EchoRelay.updateSettings(on, urlDraft, tokenDraft) },
+                )
+            },
+            onClick = { EchoRelay.updateSettings(!enabled, urlDraft, tokenDraft) },
+        )
+        RowDivider()
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+            PillTextField(
+                value = urlDraft,
+                onValueChange = { urlDraft = it },
+                placeholder = "https://alexa.truffleshark.com",
+            )
+            androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 8.dp))
+            PillTextField(
+                value = tokenDraft,
+                onValueChange = { tokenDraft = it },
+                placeholder = "Relay API_TOKEN",
+            )
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            ) {
+                TextButton(
+                    onClick = {
+                        EchoRelay.updateSettings(enabled, urlDraft, tokenDraft)
+                        EchoRelay.refreshDevices()
+                    },
+                ) { Text("Save & Refresh Speakers") }
+            }
+        }
+        devices.forEach { device ->
+            RowDivider()
+            val selected = device.id == targetDeviceId
+            SettingsRow(
+                icon = Icons.Rounded.Speaker,
+                title = device.name,
+                subtitle = buildString {
+                    append(if (device.isGroup) "Stereo Pair / Group" else "Echo Device")
+                    if (!device.online) append(" · Offline")
+                },
+                trailing = if (selected) {
+                    {
+                        androidx.compose.material3.Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                } else null,
+                onClick = { EchoRelay.selectDevice(device.id, device.name) },
+            )
+        }
+    }
+    Text(
+        text = "Streams MP3/M4A directly (and transcodes FLAC/Opus/WebM on your relay) to your Echo Stereo Pair over HTTPS AudioPlayer.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
+    )
+}
 
 @Composable
 private fun PairedRow(device: PairedDevice, addons: List<com.music.bitchord.connect.ConnectAddon>, subtitle: String) {

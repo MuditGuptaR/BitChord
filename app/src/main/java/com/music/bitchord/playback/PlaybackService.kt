@@ -1095,8 +1095,22 @@ class PlaybackService : MediaLibraryService() {
         com.music.bitchord.connect.LanConnect.createSpeaker(localPlayer = { player }, onChanged = { publishWidgetState() })
     }
 
+    /**
+     * Echo Stereo Pair / MRM group via the alexaBitchord HTTPS relay — same
+     * RemoteSpeaker model as Cast, Watch, and PC.
+     */
+    private val echoSpeaker by lazy {
+        com.music.bitchord.echo.EchoRelay.createSpeaker(
+            context = this,
+            scope = scope,
+            localPlayer = { player },
+            resolve = ::resolveForEcho,
+            onChanged = { publishWidgetState() },
+        )
+    }
+
     /** Every remote speaker, as the one the session player reports. */
-    private val speakers by lazy { Speakers(listOf(castPlayback, watchSpeaker, pcSpeaker)) }
+    private val speakers by lazy { Speakers(listOf(castPlayback, watchSpeaker, pcSpeaker, echoSpeaker)) }
 
     /**
      * Binds playback to a Listen Together party, when there is one.
@@ -2541,6 +2555,21 @@ class PlaybackService : MediaLibraryService() {
      * receiver cannot send. Runs the same resolver the player's own data source
      * does, so the receiver is handed the URL the phone would have played.
      */
+    private suspend fun resolveForEcho(item: MediaItem): com.music.bitchord.echo.EchoResolvedAudio? =
+        withContext(Dispatchers.IO) {
+            val uri = item.localConfiguration?.uri ?: return@withContext null
+            val resolver = streamResolver ?: return@withContext null
+            val resolvedSpec = DirectSourceGate.ungated { resolver.resolveDataSpec(DataSpec(uri)) }
+            val resolvedUri = resolvedSpec.uri
+            if (resolvedUri.scheme == "http" || resolvedUri.scheme == "https") {
+                com.music.bitchord.echo.EchoResolvedAudio(
+                    url = resolvedUri.toString(),
+                    headers = resolvedSpec.httpRequestHeaders,
+                    mimeType = CastPlayback.mimeTypeOf(resolvedUri),
+                )
+            } else null
+        }
+
     private suspend fun resolveForCast(item: MediaItem): CastStream? = withContext(Dispatchers.IO) {
         val uri = item.localConfiguration?.uri ?: return@withContext null
         val resolver = streamResolver ?: return@withContext null
@@ -9693,6 +9722,7 @@ class PlaybackService : MediaLibraryService() {
         WearBridge.attachStreams(null)
         WearBridge.releaseSpeaker()
         com.music.bitchord.connect.LanConnect.releaseSpeaker()
+        com.music.bitchord.echo.EchoRelay.releaseSpeaker()
         // Let go of the receiver's player but leave its session alone: a
         // service that idles out while casting is not the listener choosing to
         // stop, and the next one picks the session up where it was.

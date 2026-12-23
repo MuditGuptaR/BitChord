@@ -2,6 +2,7 @@ package com.music.bitchord.ui.player
 
 import com.music.bitchord.wear.WearBridge
 import com.music.bitchord.connect.LanConnect
+import com.music.bitchord.echo.EchoRelay
 import android.content.Context
 import android.database.ContentObserver
 import android.media.AudioManager
@@ -183,9 +184,10 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         val cast by CastController.state.collectAsStateWithLifecycle()
         val watch by WearBridge.watchOutput.collectAsStateWithLifecycle()
         val pc by LanConnect.speakerPeer.collectAsStateWithLifecycle()
+        val echo by EchoRelay.active.collectAsStateWithLifecycle()
         // While a receiver is the speaker no output of this phone is the one
-        // playing, so none of them is lit; the Cast, watch or PC row is.
-        return if (cast.casting || watch.active || pc != null) outputs.map { it.copy(isActive = false) } else outputs
+        // playing, so none of them is lit; the Cast, watch, PC or Echo row is.
+        return if (cast.casting || watch.active || pc != null || echo) outputs.map { it.copy(isActive = false) } else outputs
     }
 
     @Composable
@@ -198,11 +200,18 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         AudioRouting.select(id)
         WearBridge.leaveWatchOutput()
         LanConnect.leavePeer(resumeHere = true)
+        EchoRelay.leave(resumeHere = true)
     }
 
     override val connectOutputs: StateFlow<List<ConnectOutputUi>> by lazy {
-        combine(LanConnect.peers, LanConnect.speakerPeer) { peers, speaker ->
-            peers.map { peer ->
+        combine(
+            LanConnect.peers,
+            LanConnect.speakerPeer,
+            EchoRelay.configured,
+            EchoRelay.active,
+            EchoRelay.targetDeviceName,
+        ) { peers, speaker, echoConfigured, echoActive, echoName ->
+            val pcRows = peers.map { peer ->
                 ConnectOutputUi(
                     id = peer.id,
                     name = peer.name,
@@ -211,10 +220,27 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
                     playing = peer.state?.takeIf { it.active && it.playing && peer.id != speaker }?.track?.title,
                 )
             }
+            if (echoConfigured) {
+                pcRows + ConnectOutputUi(
+                    id = EchoRelay.OUTPUT_ID,
+                    name = echoName,
+                    form = "desktop",
+                    active = echoActive,
+                )
+            } else {
+                pcRows
+            }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     }
 
-    override fun selectConnectOutput(id: String) = LanConnect.selectPeer(id)
+    override fun selectConnectOutput(id: String) {
+        if (id == EchoRelay.OUTPUT_ID) {
+            EchoRelay.select()
+        } else {
+            EchoRelay.leave(resumeHere = false)
+            LanConnect.selectPeer(id)
+        }
+    }
 
     override val watchOutput: StateFlow<WatchOutputUi> by lazy {
         WearBridge.watchOutput
@@ -229,6 +255,7 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
         // watch picks the queue up from where the phone's player is.
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         LanConnect.leavePeer(resumeHere = false)
+        EchoRelay.leave(resumeHere = false)
         WearBridge.selectWatchOutput()
     }
 
@@ -361,6 +388,7 @@ private class CastAwareVolume(
         WearBridge.watchOutput,
         DacVolume.level,
         LanConnect.speakerVolume,
+        EchoRelay.volume,
     ) { values ->
         val phone = values[0] as Float
         val receiver = values[1] as Float
@@ -368,8 +396,10 @@ private class CastAwareVolume(
         val watch = values[3] as com.music.bitchord.wear.WatchOutputState
         val dac = values[4] as Float?
         val pc = values[5] as Float?
+        val echo = values[6] as Float?
         when {
             casting -> receiver
+            echo != null -> echo
             pc != null -> pc
             watch.active -> watch.volume
             // Direct USB: the music stream no longer reaches the DAC, so its
@@ -383,6 +413,7 @@ private class CastAwareVolume(
     override fun set(level: Float) {
         when {
             CastController.state.value.casting -> CastController.setVolume(level)
+            EchoRelay.active.value -> EchoRelay.setVolume(level)
             LanConnect.speakerPeer.value != null -> LanConnect.setPeerVolume(level)
             WearBridge.watchOutput.value.active -> WearBridge.setWatchVolume(level)
             DacVolume.level.value != null -> DacVolume.set(level)
