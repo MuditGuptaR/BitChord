@@ -166,20 +166,52 @@ internal class EchoSpeaker(
         player.stop()
 
         connectWebSocket(cfg)
-        if (cfg.deviceId.isNotBlank()) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    postJson(
-                        cfg,
-                        "/api/control/device",
-                        JSONObject().put("device_id", cfg.deviceId),
-                    )
-                }
-            }
-        }
-        loadItem(item, positionMs = pos, play = wasPlaying)
+        // Ensure relay selects the chosen Echo before /api/control/play runs
+        loadItem(item, positionMs = pos, play = wasPlaying, syncDeviceFirst = cfg.deviceId.isNotBlank())
         sink?.onRemoteRouteChanged()
         onChanged()
+    }
+
+    /** Hands active Echo playback over to a different Echo / Stereo Pair / MRM group mid-song. */
+    fun switchDevice(newDeviceId: String, newDeviceName: String) {
+        if (!active) return
+        val cfg = configProvider().copy(deviceId = newDeviceId, deviceName = newDeviceName)
+        val pos = positionMs
+        val wasPlaying = wantsPlay
+        val relayId = relayCurrentTrackId
+        val currentItem = localPlayer()?.currentMediaItem
+
+        onStatus("Switching to $newDeviceName…")
+        sink?.onRemoteRouteChanged()
+        onChanged()
+
+        scope.launch(Dispatchers.IO) {
+            // Pause the previous Echo BEFORE moving target_device_id on the relay
+            runCatching { postJson(cfg, "/api/control/pause", null) }
+            runCatching {
+                postJson(
+                    cfg,
+                    "/api/control/device",
+                    JSONObject().put("device_id", newDeviceId),
+                )
+            }
+            if (wasPlaying && relayId != null && relayQueueIds.contains(relayId)) {
+                val res = postControl(
+                    cfg,
+                    "/api/control/play",
+                    JSONObject()
+                        .put("track_id", relayId)
+                        .put("offset_ms", pos.coerceAtLeast(0L)),
+                )
+                handleControlResult(res, cfg)
+            } else if (wasPlaying && currentItem != null) {
+                launch(Dispatchers.Main) {
+                    loadItem(currentItem, positionMs = pos, play = true, syncDeviceFirst = false)
+                }
+            } else {
+                onStatus("Selected $newDeviceName")
+            }
+        }
     }
 
     fun stop(resumeHere: Boolean) {
@@ -351,7 +383,12 @@ internal class EchoSpeaker(
 
     // ---- Hybrid #4 Loading (Proxy -> Progressive -> Transcode) -----------------------
 
-    private fun loadItem(item: MediaItem, positionMs: Long, play: Boolean) {
+    private fun loadItem(
+        item: MediaItem,
+        positionMs: Long,
+        play: Boolean,
+        syncDeviceFirst: Boolean = false,
+    ) {
         loadJob?.cancel()
         prefetchJob?.cancel()
         wantsPlay = play
@@ -366,6 +403,17 @@ internal class EchoSpeaker(
 
         loadJob = scope.launch {
             try {
+                if (syncDeviceFirst && cfg.deviceId.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            postJson(
+                                cfg,
+                                "/api/control/device",
+                                JSONObject().put("device_id", cfg.deviceId),
+                            )
+                        }
+                    }
+                }
                 val relayId = ensureReady(cfg, item)
                 if (!active) return@launch
                 relayCurrentTrackId = relayId

@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
  * Mirrors [com.music.bitchord.connect.LanConnect]'s lifecycle inside BitChord.
  */
 object EchoRelay {
+    const val OUTPUT_PREFIX = "echo:"
     const val OUTPUT_ID = "echo:relay"
 
     data class EchoDevice(
@@ -91,6 +92,9 @@ object EchoRelay {
         _targetDeviceId.value = s.targetDeviceId
         _targetDeviceName.value = s.targetDeviceName
         _configured.value = s.isConfigured()
+        if (s.isConfigured()) {
+            refreshDevices()
+        }
     }
 
     fun updateSettings(enabled: Boolean, serverUrl: String, apiToken: String) {
@@ -102,7 +106,9 @@ object EchoRelay {
         _serverUrl.value = s.serverUrl
         _apiToken.value = s.apiToken
         _configured.value = s.isConfigured()
-        if (!s.isConfigured()) {
+        if (s.isConfigured()) {
+            refreshDevices()
+        } else {
             main.post { leave(resumeHere = false) }
         }
     }
@@ -216,12 +222,37 @@ object EchoRelay {
         _volume.value = null
     }
 
-    fun select() {
-        if (speaker?.active == true) return
+    fun select(deviceId: String? = null, deviceName: String? = null) {
+        val targetId = deviceId?.takeIf { it.isNotBlank() && it != "relay" }
+        val current = speaker
+        if (targetId != null) {
+            val resolvedName = deviceName?.takeIf { it.isNotBlank() }
+                ?: _devices.value.firstOrNull { it.id == targetId }?.name
+                ?: _targetDeviceName.value
+            if (current != null && current.active) {
+                if (_targetDeviceId.value == targetId) return
+                store?.let {
+                    it.targetDeviceId = targetId
+                    it.targetDeviceName = resolvedName
+                }
+                _targetDeviceId.value = targetId
+                _targetDeviceName.value = resolvedName
+                current.switchDevice(targetId, resolvedName)
+                return
+            }
+            store?.let {
+                it.targetDeviceId = targetId
+                it.targetDeviceName = resolvedName
+            }
+            _targetDeviceId.value = targetId
+            _targetDeviceName.value = resolvedName
+        } else if (current?.active == true) {
+            return
+        }
         if (CastController.state.value.casting) CastController.disconnect(resumeHere = false)
         if (WearBridge.watchOutput.value.active) WearBridge.leaveWatchOutput()
         com.music.bitchord.connect.LanConnect.leavePeer(resumeHere = false)
-        speaker?.start()
+        current?.start()
     }
 
     fun leave(resumeHere: Boolean = true) {

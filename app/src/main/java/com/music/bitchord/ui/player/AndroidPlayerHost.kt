@@ -209,8 +209,20 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
             LanConnect.speakerPeer,
             EchoRelay.configured,
             EchoRelay.active,
+            EchoRelay.devices,
+            EchoRelay.targetDeviceId,
             EchoRelay.targetDeviceName,
-        ) { peers, speaker, echoConfigured, echoActive, echoName ->
+        ) { values ->
+            @Suppress("UNCHECKED_CAST")
+            val peers = values[0] as List<LanConnect.Peer>
+            val speaker = values[1] as String?
+            val echoConfigured = values[2] as Boolean
+            val echoActive = values[3] as Boolean
+            @Suppress("UNCHECKED_CAST")
+            val echoDevices = values[4] as List<EchoRelay.EchoDevice>
+            val echoTargetId = values[5] as String
+            val echoTargetName = values[6] as String
+
             val pcRows = peers.map { peer ->
                 ConnectOutputUi(
                     id = peer.id,
@@ -220,22 +232,38 @@ class AndroidPlayerHost(context: Context) : PlayerHost {
                     playing = peer.state?.takeIf { it.active && it.playing && peer.id != speaker }?.track?.title,
                 )
             }
-            if (echoConfigured) {
-                pcRows + ConnectOutputUi(
-                    id = EchoRelay.OUTPUT_ID,
-                    name = echoName,
-                    form = "desktop",
-                    active = echoActive,
-                )
-            } else {
+            if (!echoConfigured) {
                 pcRows
+            } else {
+                val online = echoDevices.filter { it.online }
+                val echoRows = if (online.isNotEmpty()) {
+                    online.map { d ->
+                        ConnectOutputUi(
+                            id = "${EchoRelay.OUTPUT_PREFIX}${d.id}",
+                            name = if (d.isGroup) "${d.name} (Group)" else d.name,
+                            form = "desktop",
+                            active = echoActive && d.id == echoTargetId,
+                        )
+                    }
+                } else {
+                    listOf(
+                        ConnectOutputUi(
+                            id = "${EchoRelay.OUTPUT_PREFIX}${echoTargetId.ifBlank { "relay" }}",
+                            name = echoTargetName,
+                            form = "desktop",
+                            active = echoActive,
+                        ),
+                    )
+                }
+                pcRows + echoRows
             }
         }.stateIn(scope, SharingStarted.Eagerly, emptyList())
     }
 
     override fun selectConnectOutput(id: String) {
-        if (id == EchoRelay.OUTPUT_ID) {
-            EchoRelay.select()
+        if (id.startsWith(EchoRelay.OUTPUT_PREFIX)) {
+            val deviceId = id.removePrefix(EchoRelay.OUTPUT_PREFIX)
+            EchoRelay.select(deviceId = deviceId)
         } else {
             EchoRelay.leave(resumeHere = false)
             LanConnect.selectPeer(id)
