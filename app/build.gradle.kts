@@ -69,6 +69,8 @@ if (addonAuthServer.isEmpty()) {
     logger.warn("ADDON_AUTH_SERVER is not set (local.properties): addons that ask for BitChord auth won't work in this build.")
 }
 
+val onlyArm64: Boolean = (project.findProperty("onlyArm64") as String?)?.toBoolean() == true
+
 // See the root build.gradle.kts: one version for the phone and its watch app.
 val betaSuffix = rootProject.extra["bitchordBetaSuffix"] as String
 
@@ -113,14 +115,22 @@ android {
         // the same GitHub release, told apart by file name. See
         // AppUpdateChecker.apkAssetUrl.
         buildConfigField("String", "UPDATE_APK_PREFIX", "\"BitChord-\"")
+        if (onlyArm64) {
+            // Compiles CMake/native libs for arm64-v8a only (Pixel & modern Android phones)
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
+        }
     }
 
     splits {
         abi {
-            isEnable = true
-            reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
-            isUniversalApk = true
+            isEnable = !onlyArm64
+            if (!onlyArm64) {
+                reset()
+                include("armeabi-v7a", "arm64-v8a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
 
