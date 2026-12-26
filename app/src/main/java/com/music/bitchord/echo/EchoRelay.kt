@@ -142,7 +142,7 @@ object EchoRelay {
                     .get()
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
+                    val text = resp.body.string()
                     if (!resp.isSuccessful) {
                         error("HTTP ${resp.code}: ${extractDetail(text)}")
                     }

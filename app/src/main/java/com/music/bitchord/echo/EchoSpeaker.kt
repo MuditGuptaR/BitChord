@@ -670,7 +670,7 @@ internal class EchoSpeaker(
             .build()
 
         val relayId = client.newCall(uploadReq).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             if (!resp.isSuccessful) {
                 throw IOException("Relay upload failed (HTTP ${resp.code}): ${extractDetail(text)}")
             }
@@ -724,7 +724,7 @@ internal class EchoSpeaker(
             .put(bytes.toRequestBody(OCTET_MEDIA_TYPE))
             .build()
         return client.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             if (!resp.isSuccessful) {
                 throw IOException("Chunk upload failed (HTTP ${resp.code}): ${extractDetail(text)}")
             }
@@ -749,7 +749,7 @@ internal class EchoSpeaker(
             val total = parseContentRangeTotal(resp.header("Content-Range"))
                 .takeIf { it > 0L }
                 ?: if (resp.code == 200) (resp.header("Content-Length")?.toLongOrNull() ?: -1L) else -1L
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val bytes = resp.body.bytes()
             return bytes to total
         }
     }
@@ -903,7 +903,7 @@ internal class EchoSpeaker(
             .post(reqBody)
             .build()
         client.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
+            val text = resp.body.string()
             if (!resp.isSuccessful) {
                 throw IOException("HTTP ${resp.code}: ${extractDetail(text)}")
             }
