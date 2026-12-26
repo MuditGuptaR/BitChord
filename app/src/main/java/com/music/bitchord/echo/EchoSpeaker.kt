@@ -116,6 +116,10 @@ internal class EchoSpeaker(
     private val relayStatuses = ConcurrentHashMap<String, String>()
     private val relayErrors = ConcurrentHashMap<String, String>()
     private val relayQueueIds = ConcurrentHashMap.newKeySet<String>()
+    private val directRelayIds = ConcurrentHashMap.newKeySet<String>()
+    private val directFailedMediaIds = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var directConsecutiveFailures = 0
+    @Volatile private var directDisabledForSession = false
 
     override val playWhenReady: Boolean get() = wantsPlay
     override val isPlaying: Boolean get() = active && !loading && relayPlaying
@@ -388,6 +392,7 @@ internal class EchoSpeaker(
         positionMs: Long,
         play: Boolean,
         syncDeviceFirst: Boolean = false,
+        skipDirect: Boolean = false,
     ) {
         loadJob?.cancel()
         prefetchJob?.cancel()
@@ -414,7 +419,7 @@ internal class EchoSpeaker(
                         }
                     }
                 }
-                val relayId = ensureReady(cfg, item)
+                val relayId = ensureReady(cfg, item, skipDirect = skipDirect)
                 if (!active) return@launch
                 relayCurrentTrackId = relayId
                 if (play) {
@@ -462,10 +467,19 @@ internal class EchoSpeaker(
         }
     }
 
-    private suspend fun ensureReady(cfg: EchoRelayConfig, item: MediaItem): String =
+    private suspend fun ensureReady(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        skipDirect: Boolean = false,
+    ): String =
         withContext(Dispatchers.IO) {
             val existing = mediaToRelayId[item.mediaId]
-            if (existing != null && relayQueueIds.contains(existing) && relayStatuses[existing] == "ready") {
+            if (
+                existing != null &&
+                !(skipDirect && directRelayIds.contains(existing)) &&
+                relayQueueIds.contains(existing) &&
+                relayStatuses[existing] == "ready"
+            ) {
                 return@withContext existing
             }
 
@@ -487,14 +501,24 @@ internal class EchoSpeaker(
             val resolved = resolve(item) ?: throw IOException("Could not resolve audio stream URL")
             val ext = extensionForMime(resolved.mimeType, resolved.url)
 
-            // 1) Try direct VPS 64 KB chunk proxy first (zero phone upload!)
+            // 1) Try VPS 64 KB chunk proxy first, or direct-to-Echo HTTPS URL (zero phone upload!)
             if (ext in PASS_THROUGH_EXTS) {
-                val proxiedId = tryRegisterProxy(cfg, resolved, title, artist)
-                if (proxiedId != null) {
-                    mediaToRelayId[item.mediaId] = proxiedId
-                    relayIdToMedia[proxiedId] = item.mediaId
-                    onStatus("Streaming \"$title\" directly via relay")
-                    return@withContext proxiedId
+                val allowDirect = !skipDirect &&
+                    !directDisabledForSession &&
+                    !directFailedMediaIds.contains(item.mediaId) &&
+                    resolved.url.startsWith("https://", ignoreCase = true)
+                val registered = tryRegisterProxy(cfg, resolved, title, artist, allowDirect = allowDirect)
+                if (registered != null) {
+                    val (regId, mode) = registered
+                    mediaToRelayId[item.mediaId] = regId
+                    relayIdToMedia[regId] = item.mediaId
+                    if (mode == "direct") {
+                        directRelayIds.add(regId)
+                        onStatus("Playing directly on Echo: \"$title\"")
+                    } else {
+                        onStatus("Streaming \"$title\" directly via relay")
+                    }
+                    return@withContext regId
                 }
                 // 2) Fallback: phone Range-chunk download + progressive 512 KB stream
                 onStatus("Buffering \"$title\" progressively…")
@@ -510,7 +534,8 @@ internal class EchoSpeaker(
         resolved: EchoResolvedAudio,
         title: String,
         artist: String,
-    ): String? = runCatching {
+        allowDirect: Boolean,
+    ): Pair<String, String>? = runCatching {
         val headersObj = JSONObject()
         resolved.headers.forEach { (k, v) -> headersObj.put(k, v) }
         val payload = JSONObject()
@@ -520,14 +545,16 @@ internal class EchoSpeaker(
             .put("artist", artist)
             .put("mime_type", resolved.mimeType)
             .put("source", "bitchord")
+            .put("allow_direct", allowDirect)
         val text = postJson(cfg, "/api/tracks/url", payload)
         val obj = JSONObject(text)
-        if (obj.optString("mode") == "proxy") {
+        val mode = obj.optString("mode")
+        if (mode == "proxy" || mode == "direct") {
             val track = obj.getJSONObject("track")
             val id = track.getString("id")
             relayStatuses[id] = "ready"
             relayQueueIds.add(id)
-            id
+            id to mode
         } else {
             Log.d(TAG, "proxy declined: ${obj.optString("reason")}")
             null
@@ -923,6 +950,32 @@ internal class EchoSpeaker(
             relayCurrentTrackId = curId
 
             val lastEvt = obj.optString("last_event", "")
+            if (lastEvt == "PlaybackStarted" && curId != null && directRelayIds.contains(curId)) {
+                directConsecutiveFailures = 0
+            }
+            if (lastEvt == "PlaybackFailed" && curId != null && directRelayIds.remove(curId)) {
+                val failedMediaId = relayIdToMedia[curId]
+                val player = localPlayer()
+                val failedItem = if (player != null && failedMediaId != null) {
+                    indexOfMediaId(player, failedMediaId)?.let { player.getMediaItemAt(it) }
+                } else {
+                    null
+                }
+                if (failedMediaId != null && directFailedMediaIds.add(failedMediaId)) {
+                    mediaToRelayId.remove(failedMediaId)
+                    directConsecutiveFailures += 1
+                    if (directConsecutiveFailures >= 2) {
+                        directDisabledForSession = true
+                        onStatus("Echo rejected direct links — falling back to relay stream…")
+                    } else {
+                        onStatus("Direct link rejected by Echo — falling back to relay stream…")
+                    }
+                    if (failedItem != null) {
+                        loadItem(failedItem, positionMs = relayOffsetMs, play = true, skipDirect = true)
+                        return
+                    }
+                }
+            }
             if (lastEvt.isNotBlank() && serverErr.isBlank()) {
                 onStatus("Echo: $lastEvt")
             }
