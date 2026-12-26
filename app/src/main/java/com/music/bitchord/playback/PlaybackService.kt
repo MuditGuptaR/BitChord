@@ -2550,12 +2550,32 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Resolves an HTTP stream URL and headers for [com.music.bitchord.echo.EchoSpeaker]
-     * to download on the phone and push to the alexaBitchord VPS relay.
+     * Resolves an HTTP stream URL and headers for [com.music.bitchord.echo.EchoSpeaker].
+     * Prefers native AAC-LC/M4A (`itag 140`) for YouTube tracks so Echo Dot plays
+     * directly with zero ffmpeg transcoding and ~50% fewer bytes than 256k MP3.
      */
     private suspend fun resolveForEcho(item: MediaItem): com.music.bitchord.echo.EchoResolvedAudio? =
         withContext(Dispatchers.IO) {
             val uri = item.localConfiguration?.uri ?: return@withContext null
+            if (uri.scheme == "bitchord" && uri.host == "watch") {
+                val videoId = uri.getQueryParameter("v")
+                if (!videoId.isNullOrBlank()) {
+                    val m4a = runCatching {
+                        StreamResolver.resolveForDownload(
+                            videoId = videoId,
+                            maxKbps = 256,
+                            requireM4a = true,
+                        )
+                    }.getOrNull()
+                    if (m4a != null && (m4a.url.startsWith("http://") || m4a.url.startsWith("https://"))) {
+                        return@withContext com.music.bitchord.echo.EchoResolvedAudio(
+                            url = m4a.url,
+                            headers = StreamResolver.mediaHeadersFor(m4a.url),
+                            mimeType = "audio/mp4",
+                        )
+                    }
+                }
+            }
             val resolver = streamResolver ?: return@withContext null
             val resolvedSpec = DirectSourceGate.ungated { resolver.resolveDataSpec(DataSpec(uri)) }
             val resolvedUri = resolvedSpec.uri

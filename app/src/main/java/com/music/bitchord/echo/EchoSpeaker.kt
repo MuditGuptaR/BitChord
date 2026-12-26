@@ -35,6 +35,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
@@ -48,16 +49,14 @@ class EchoResolvedAudio(
 
 /**
  * Echo Stereo Pair / MRM group as a [RemoteSpeaker] backed by the alexaBitchord
- * HTTPS relay.
- *
- * Follows the exact same model as [CastPlayback] and [PcSpeaker]:
- * - This phone's ExoPlayer keeps ownership of the queue and stays paused/idle.
- * - Audio bytes are downloaded on the phone (avoiding datacenter IP blocks on
- *   googlevideo.com) or read directly from local files, then uploaded to the
- *   VPS relay (`POST /api/tracks`). The relay passes MP3/M4A through untouched
- *   and transcodes FLAC/Opus/WebM/WAV to 256 kbps CBR MP3 for Alexa.
- * - Live state arrives over `WS /api/ws`, so voice commands on the Echo keep
- *   BitChord's notification, lock screen, seek bar, and queue in sync.
+ * HTTPS relay using the Hybrid #4 pipeline:
+ * 1. Try `POST /api/tracks/url` so the VPS proxies non-IP-bound M4A/MP3 streams
+ *    in 64 KB chunks with zero phone upload (~0.3s startup).
+ * 2. If origin is IP-bound (`403`), download on the phone in 1 MB Range chunks
+ *    (avoids YouTube single-GET throttling) and stream progressively via
+ *    `/api/tracks/stream/{start,chunk,finish}` — Alexa starts playing as soon as
+ *    the first 512 KB arrives while the rest uploads behind playback.
+ * 3. Only transcode-required formats (FLAC/Opus/WebM/WAV) use full upload.
  */
 internal class EchoSpeaker(
     private val context: Context,
@@ -97,6 +96,7 @@ internal class EchoSpeaker(
     private var loadJob: Job? = null
     private var prefetchJob: Job? = null
     private var volumeJob: Job? = null
+    private val streamUploadJobs = ConcurrentHashMap<String, Job>()
     private var wsRetryCount = 0
 
     // State mirrored from VPS WebSocket snapshots
@@ -193,6 +193,8 @@ internal class EchoSpeaker(
         loadJob?.cancel()
         prefetchJob?.cancel()
         volumeJob?.cancel()
+        streamUploadJobs.values.forEach { it.cancel() }
+        streamUploadJobs.clear()
         disconnectWebSocket()
 
         if (cfg.serverUrl.isNotBlank() && cfg.apiToken.isNotBlank()) {
@@ -308,7 +310,6 @@ internal class EchoSpeaker(
         if (!active || item == null) return
         val relayId = mediaToRelayId[item.mediaId]
         if (relayId != null && relayId == relayCurrentTrackId && !loading) {
-            // The Echo auto-advanced first; warm the track after this one.
             prefetchNext(item.mediaId)
             return
         }
@@ -348,7 +349,7 @@ internal class EchoSpeaker(
         play()
     }
 
-    // ---- Upload + Playback Loading ---------------------------------------------------
+    // ---- Hybrid #4 Loading (Proxy -> Progressive -> Transcode) -----------------------
 
     private fun loadItem(item: MediaItem, positionMs: Long, play: Boolean) {
         loadJob?.cancel()
@@ -359,13 +360,13 @@ internal class EchoSpeaker(
         requestedAtElapsed = SystemClock.elapsedRealtime()
         val cfg = configProvider()
         val title = item.mediaMetadata.title?.toString().orEmpty().ifBlank { "Track" }
-        onStatus("Sending \"$title\" to Echo relay…")
+        onStatus("Connecting \"$title\" to Echo…")
         sink?.onRemotePlaybackChanged()
         onChanged()
 
         loadJob = scope.launch {
             try {
-                val relayId = ensureUploaded(cfg, item)
+                val relayId = ensureReady(cfg, item)
                 if (!active) return@launch
                 relayCurrentTrackId = relayId
                 if (play) {
@@ -392,7 +393,7 @@ internal class EchoSpeaker(
                 Log.w(TAG, "loadItem failed", e)
                 loading = false
                 wantsPlay = false
-                onStatus("Echo error: ${e.message ?: "upload failed"}")
+                onStatus("Echo error: ${e.message ?: "failed"}")
                 sink?.onRemotePlaybackChanged()
                 onChanged()
             }
@@ -408,12 +409,12 @@ internal class EchoSpeaker(
                 val idx = indexOfMediaId(p, currentMediaId) ?: return@withContext null
                 if (idx + 1 < p.mediaItemCount) p.getMediaItemAt(idx + 1) else null
             } ?: return@launch
-            runCatching { ensureUploaded(cfg, nextItem) }
+            runCatching { ensureReady(cfg, nextItem) }
                 .onFailure { if (it !is CancellationException) Log.d(TAG, "prefetch skipped: ${it.message}") }
         }
     }
 
-    private suspend fun ensureUploaded(cfg: EchoRelayConfig, item: MediaItem): String =
+    private suspend fun ensureReady(cfg: EchoRelayConfig, item: MediaItem): String =
         withContext(Dispatchers.IO) {
             val existing = mediaToRelayId[item.mediaId]
             if (existing != null && relayQueueIds.contains(existing) && relayStatuses[existing] == "ready") {
@@ -425,101 +426,351 @@ internal class EchoSpeaker(
             val title = item.mediaMetadata.title?.toString().orEmpty().ifBlank { "Track" }
             val artist = item.mediaMetadata.artist?.toString().orEmpty()
 
-            val tempFile: File
-            val ext: String
-            val mimeType: String
-
             if (uri.scheme == "content" || uri.scheme == "file") {
-                val guessedMime = context.contentResolver.getType(uri) ?: guessMimeFromUri(uri)
-                mimeType = guessedMime
-                ext = extensionForMime(guessedMime, queryDisplayName(uri) ?: uri.lastPathSegment.orEmpty())
-                tempFile = File(uploadDir, "up-${System.nanoTime()}$ext")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    tempFile.outputStream().use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            ensureActive()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                        }
-                    }
-                } ?: throw IOException("Could not open local audio file")
-            } else {
-                val resolved = resolve(item) ?: throw IOException("Could not resolve audio stream URL")
-                mimeType = resolved.mimeType
-                ext = extensionForMime(resolved.mimeType, resolved.url)
-                tempFile = File(uploadDir, "up-${System.nanoTime()}$ext")
-                val reqBuilder = Request.Builder().url(resolved.url)
-                resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
-                client.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IOException("Audio download failed (HTTP ${resp.code})")
-                    }
-                    val body = resp.body ?: throw IOException("Empty audio response")
-                    body.byteStream().use { input ->
-                        tempFile.outputStream().use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                output.write(buf, 0, n)
-                            }
-                        }
-                    }
+                val mime = context.contentResolver.getType(uri) ?: guessMimeFromUri(uri)
+                val ext = extensionForMime(mime, queryDisplayName(uri) ?: uri.lastPathSegment.orEmpty())
+                return@withContext if (ext in PASS_THROUGH_EXTS) {
+                    streamLocalProgressive(cfg, item, uri, title, artist, mime, ext)
+                } else {
+                    uploadLocalFull(cfg, item, uri, title, artist, mime, ext)
                 }
             }
 
+            val resolved = resolve(item) ?: throw IOException("Could not resolve audio stream URL")
+            val ext = extensionForMime(resolved.mimeType, resolved.url)
+
+            // 1) Try direct VPS 64 KB chunk proxy first (zero phone upload!)
+            if (ext in PASS_THROUGH_EXTS) {
+                val proxiedId = tryRegisterProxy(cfg, resolved, title, artist)
+                if (proxiedId != null) {
+                    mediaToRelayId[item.mediaId] = proxiedId
+                    relayIdToMedia[proxiedId] = item.mediaId
+                    onStatus("Streaming \"$title\" directly via relay")
+                    return@withContext proxiedId
+                }
+                // 2) Fallback: phone Range-chunk download + progressive 512 KB stream
+                onStatus("Buffering \"$title\" progressively…")
+                return@withContext streamRemoteProgressive(cfg, item, resolved, title, artist, ext)
+            }
+
+            // 3) Non-MP3/M4A (e.g. WebM/Opus/FLAC): Range-chunk download + full upload for ffmpeg
+            uploadRemoteFull(cfg, item, resolved, title, artist, ext)
+        }
+
+    private fun tryRegisterProxy(
+        cfg: EchoRelayConfig,
+        resolved: EchoResolvedAudio,
+        title: String,
+        artist: String,
+    ): String? = runCatching {
+        val headersObj = JSONObject()
+        resolved.headers.forEach { (k, v) -> headersObj.put(k, v) }
+        val payload = JSONObject()
+            .put("url", resolved.url)
+            .put("headers", headersObj)
+            .put("title", title)
+            .put("artist", artist)
+            .put("mime_type", resolved.mimeType)
+            .put("source", "bitchord")
+        val text = postJson(cfg, "/api/tracks/url", payload)
+        val obj = JSONObject(text)
+        if (obj.optString("mode") == "proxy") {
+            val track = obj.getJSONObject("track")
+            val id = track.getString("id")
+            relayStatuses[id] = "ready"
+            relayQueueIds.add(id)
+            id
+        } else {
+            Log.d(TAG, "proxy declined: ${obj.optString("reason")}")
+            null
+        }
+    }.getOrNull()
+
+    private suspend fun streamRemoteProgressive(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        resolved: EchoResolvedAudio,
+        title: String,
+        artist: String,
+        ext: String,
+    ): String {
+        val (firstBytes, totalBytes) = fetchRangeChunk(resolved, 0L, INITIAL_CHUNK_BYTES - 1L)
+        val safeName = sanitizeFilename(title) + ext
+        val relayId = startProgressive(cfg, safeName, resolved.mimeType, title, artist, totalBytes)
+        mediaToRelayId[item.mediaId] = relayId
+        relayIdToMedia[relayId] = item.mediaId
+
+        val statusAfterFirst = putChunk(cfg, relayId, 0L, firstBytes)
+        if (statusAfterFirst == "ready" && (totalBytes <= 0L || firstBytes.size < totalBytes)) {
+            val job = scope.launch(Dispatchers.IO) {
+                try {
+                    var offset = firstBytes.size.toLong()
+                    while (totalBytes <= 0L || offset < totalBytes) {
+                        ensureActive()
+                        val end = if (totalBytes > 0L) {
+                            minOf(offset + RANGE_CHUNK_BYTES - 1L, totalBytes - 1L)
+                        } else {
+                            offset + RANGE_CHUNK_BYTES - 1L
+                        }
+                        val (chunk, _) = fetchRangeChunk(resolved, offset, end)
+                        if (chunk.isEmpty()) break
+                        putChunk(cfg, relayId, offset, chunk)
+                        val wanted = end - offset + 1L
+                        offset += chunk.size
+                        if (totalBytes <= 0L && chunk.size < wanted) break
+                    }
+                    postJson(cfg, "/api/tracks/stream/$relayId/finish", null)
+                    relayStatuses[relayId] = "ready"
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "progressive upload ended early for $relayId: ${e.message}")
+                    runCatching { postJson(cfg, "/api/tracks/stream/$relayId/finish", null) }
+                } finally {
+                    streamUploadJobs.remove(relayId)
+                }
+            }
+            streamUploadJobs[relayId] = job
+            return relayId
+        }
+
+        // Small file already fits inside the first chunk: finalize right away
+        postJson(cfg, "/api/tracks/stream/$relayId/finish", null)
+        relayStatuses[relayId] = "ready"
+        return relayId
+    }
+
+    private suspend fun streamLocalProgressive(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        uri: Uri,
+        title: String,
+        artist: String,
+        mime: String,
+        ext: String,
+    ): String {
+        val totalBytes = queryFileSize(uri)
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Could not open local audio file")
+        val safeName = sanitizeFilename(title) + ext
+        val relayId = startProgressive(cfg, safeName, mime, title, artist, totalBytes)
+        mediaToRelayId[item.mediaId] = relayId
+        relayIdToMedia[relayId] = item.mediaId
+
+        // Read first 512 KB synchronously so Echo starts immediately
+        val firstChunk = readExactUpTo(input, INITIAL_CHUNK_BYTES.toInt())
+        if (firstChunk.isNotEmpty()) {
+            putChunk(cfg, relayId, 0L, firstChunk)
+        }
+        if (totalBytes in 1..firstChunk.size.toLong()) {
+            input.close()
+            postJson(cfg, "/api/tracks/stream/$relayId/finish", null)
+            relayStatuses[relayId] = "ready"
+            return relayId
+        }
+
+        val job = scope.launch(Dispatchers.IO) {
             try {
-                val safeName = sanitizeFilename(title) + ext
-                val multipart = MultipartBody.Builder()
-                    .setType(MultipartBody.FORM)
-                    .addFormDataPart("title", title)
-                    .addFormDataPart("artist", artist)
-                    .addFormDataPart("source", "bitchord")
-                    .addFormDataPart("file", safeName, tempFile.asRequestBody(mimeType.toMediaType()))
-                    .build()
-
-                val uploadReq = Request.Builder()
-                    .url("${cfg.serverUrl}/api/tracks")
-                    .header("Authorization", "Bearer ${cfg.apiToken}")
-                    .post(multipart)
-                    .build()
-
-                val relayId = client.newCall(uploadReq).execute().use { resp ->
-                    val text = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        throw IOException("Relay upload failed (HTTP ${resp.code}): ${extractDetail(text)}")
+                input.use { stream ->
+                    var offset = firstChunk.size.toLong()
+                    while (true) {
+                        ensureActive()
+                        val chunk = readExactUpTo(stream, RANGE_CHUNK_BYTES.toInt())
+                        if (chunk.isEmpty()) break
+                        putChunk(cfg, relayId, offset, chunk)
+                        offset += chunk.size
                     }
-                    val trackObj = JSONObject(text).getJSONObject("track")
-                    val id = trackObj.getString("id")
-                    val st = trackObj.optString("status", "uploading")
-                    relayStatuses[id] = st
-                    relayQueueIds.add(id)
-                    id
                 }
-
-                mediaToRelayId[item.mediaId] = relayId
-                relayIdToMedia[relayId] = item.mediaId
-
-                // Wait for pass-through or background ffmpeg transcode on VPS
-                val deadline = SystemClock.elapsedRealtime() + READY_TIMEOUT_MS
-                while (SystemClock.elapsedRealtime() < deadline) {
-                    ensureActive()
-                    val st = relayStatuses[relayId]
-                    if (st == "ready") return@withContext relayId
-                    if (st == "error") {
-                        throw IOException(relayErrors[relayId] ?: "Relay transcode failed")
-                    }
-                    if (st == "transcoding") onStatus("Transcoding \"$title\" on relay…")
-                    delay(350L)
-                }
-                throw IOException("Timed out waiting for relay to prepare \"$title\"")
+                postJson(cfg, "/api/tracks/stream/$relayId/finish", null)
+                relayStatuses[relayId] = "ready"
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w(TAG, "local progressive upload failed for $relayId: ${e.message}")
+                runCatching { postJson(cfg, "/api/tracks/stream/$relayId/finish", null) }
             } finally {
-                runCatching { tempFile.delete() }
+                streamUploadJobs.remove(relayId)
             }
         }
+        streamUploadJobs[relayId] = job
+        return relayId
+    }
+
+    private suspend fun uploadRemoteFull(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        resolved: EchoResolvedAudio,
+        title: String,
+        artist: String,
+        ext: String,
+    ): String {
+        val tempFile = File(uploadDir, "up-${System.nanoTime()}$ext")
+        try {
+            var offset = 0L
+            var total = -1L
+            tempFile.outputStream().use { out ->
+                while (total < 0L || offset < total) {
+                    val end = if (total > 0L) minOf(offset + RANGE_CHUNK_BYTES - 1L, total - 1L) else offset + RANGE_CHUNK_BYTES - 1L
+                    val (chunk, size) = fetchRangeChunk(resolved, offset, end)
+                    if (size > 0L) total = size
+                    if (chunk.isEmpty()) break
+                    out.write(chunk)
+                    offset += chunk.size
+                    if (total < 0L && chunk.size < RANGE_CHUNK_BYTES) break
+                }
+            }
+            return uploadFileAndWait(cfg, item, tempFile, title, artist, resolved.mimeType, ext)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private suspend fun uploadLocalFull(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        uri: Uri,
+        title: String,
+        artist: String,
+        mime: String,
+        ext: String,
+    ): String {
+        val tempFile = File(uploadDir, "up-${System.nanoTime()}$ext")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tempFile.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
+            } ?: throw IOException("Could not open local audio file")
+            return uploadFileAndWait(cfg, item, tempFile, title, artist, mime, ext)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private suspend fun uploadFileAndWait(
+        cfg: EchoRelayConfig,
+        item: MediaItem,
+        tempFile: File,
+        title: String,
+        artist: String,
+        mimeType: String,
+        ext: String,
+    ): String {
+        val safeName = sanitizeFilename(title) + ext
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("title", title)
+            .addFormDataPart("artist", artist)
+            .addFormDataPart("source", "bitchord")
+            .addFormDataPart("file", safeName, tempFile.asRequestBody(mimeType.toMediaType()))
+            .build()
+
+        val uploadReq = Request.Builder()
+            .url("${cfg.serverUrl}/api/tracks")
+            .header("Authorization", "Bearer ${cfg.apiToken}")
+            .post(multipart)
+            .build()
+
+        val relayId = client.newCall(uploadReq).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("Relay upload failed (HTTP ${resp.code}): ${extractDetail(text)}")
+            }
+            val id = JSONObject(text).getJSONObject("track").getString("id")
+            relayStatuses[id] = JSONObject(text).getJSONObject("track").optString("status", "uploading")
+            relayQueueIds.add(id)
+            id
+        }
+
+        mediaToRelayId[item.mediaId] = relayId
+        relayIdToMedia[relayId] = item.mediaId
+
+        val deadline = SystemClock.elapsedRealtime() + READY_TIMEOUT_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val st = relayStatuses[relayId]
+            if (st == "ready") return relayId
+            if (st == "error") throw IOException(relayErrors[relayId] ?: "Relay transcode failed")
+            if (st == "transcoding") onStatus("Transcoding \"$title\" on relay…")
+            delay(300L)
+        }
+        throw IOException("Timed out waiting for relay to prepare \"$title\"")
+    }
+
+    private fun startProgressive(
+        cfg: EchoRelayConfig,
+        filename: String,
+        mimeType: String,
+        title: String,
+        artist: String,
+        totalBytes: Long,
+    ): String {
+        val payload = JSONObject()
+            .put("filename", filename)
+            .put("mime_type", mimeType)
+            .put("title", title)
+            .put("artist", artist)
+            .put("total_bytes", totalBytes.coerceAtLeast(0L))
+            .put("source", "bitchord")
+        val text = postJson(cfg, "/api/tracks/stream/start", payload)
+        val track = JSONObject(text).getJSONObject("track")
+        val id = track.getString("id")
+        relayStatuses[id] = track.optString("status", "streaming")
+        relayQueueIds.add(id)
+        return id
+    }
+
+    private fun putChunk(cfg: EchoRelayConfig, trackId: String, offset: Long, bytes: ByteArray): String {
+        val req = Request.Builder()
+            .url("${cfg.serverUrl}/api/tracks/stream/$trackId/chunk?offset=$offset")
+            .header("Authorization", "Bearer ${cfg.apiToken}")
+            .put(bytes.toRequestBody(OCTET_MEDIA_TYPE))
+            .build()
+        return client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IOException("Chunk upload failed (HTTP ${resp.code}): ${extractDetail(text)}")
+            }
+            val st = JSONObject(text).optString("status", "streaming")
+            relayStatuses[trackId] = st
+            st
+        }
+    }
+
+    private fun fetchRangeChunk(
+        resolved: EchoResolvedAudio,
+        start: Long,
+        end: Long,
+    ): Pair<ByteArray, Long> {
+        val reqBuilder = Request.Builder()
+            .url(resolved.url)
+            .header("Range", "bytes=$start-$end")
+        resolved.headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code == 416) return ByteArray(0) to -1L
+            if (!resp.isSuccessful) throw IOException("Audio download failed (HTTP ${resp.code})")
+            val total = parseContentRangeTotal(resp.header("Content-Range"))
+                .takeIf { it > 0L }
+                ?: if (resp.code == 200) (resp.header("Content-Length")?.toLongOrNull() ?: -1L) else -1L
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            return bytes to total
+        }
+    }
+
+    private fun readExactUpTo(input: InputStream, maxBytes: Int): ByteArray {
+        val buf = ByteArray(maxBytes)
+        var filled = 0
+        while (filled < maxBytes) {
+            val n = input.read(buf, filled, maxBytes - filled)
+            if (n <= 0) break
+            filled += n
+        }
+        return if (filled == maxBytes) buf else buf.copyOf(filled)
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val slash = header.lastIndexOf('/')
+        if (slash < 0 || slash + 1 >= header.length) return -1L
+        return header.substring(slash + 1).trim().toLongOrNull() ?: -1L
+    }
 
     // ---- WebSocket Live Sync ---------------------------------------------------------
 
@@ -628,7 +879,6 @@ internal class EchoSpeaker(
                 onStatus("Echo: $lastEvt")
             }
 
-            // Follow Echo-initiated track changes (e.g. ENQUEUE auto-next or voice "next")
             val mediaId = curId?.let { relayIdToMedia[it] }
             val player = localPlayer()
             if (player != null && mediaId != null && player.currentMediaItem?.mediaId != mediaId) {
@@ -701,6 +951,13 @@ internal class EchoSpeaker(
             }
         }.getOrNull()
 
+    private fun queryFileSize(uri: Uri): Long =
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else 0L
+            } ?: 0L
+        }.getOrDefault(0L)
+
     private fun guessMimeFromUri(uri: Uri): String {
         val p = uri.toString().lowercase()
         return when {
@@ -748,6 +1005,10 @@ internal class EchoSpeaker(
         private const val TAG = "BitChordEcho"
         private const val SEEK_GRACE_MS = 2_500L
         private const val READY_TIMEOUT_MS = 45_000L
+        private const val INITIAL_CHUNK_BYTES = 512L * 1024L
+        private const val RANGE_CHUNK_BYTES = 1024L * 1024L
+        private val PASS_THROUGH_EXTS = setOf(".mp3", ".m4a", ".mp4", ".aac")
         private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
+        private val OCTET_MEDIA_TYPE = "application/octet-stream".toMediaType()
     }
 }
