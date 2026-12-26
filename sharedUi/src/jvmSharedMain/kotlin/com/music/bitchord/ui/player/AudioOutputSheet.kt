@@ -1,5 +1,11 @@
 package com.music.bitchord.ui.player
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
@@ -48,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import org.jetbrains.compose.resources.stringResource
@@ -128,8 +136,16 @@ internal fun AudioOutputSheet(
                 WatchRow(watch = watch, onClick = { PlayerPlatform.host.selectWatchOutput() })
             }
             // BitChord on a PC on this network, by the PC's own name.
-            pcs.forEach { pc ->
+            val lanPcs = pcs.filterNot { it.id.startsWith("echo:") }
+            val echoDevices = pcs.filter { it.id.startsWith("echo:") }
+            lanPcs.forEach { pc ->
                 ConnectRow(pc = pc, onClick = { PlayerPlatform.host.selectConnectOutput(pc.id) })
+            }
+            if (echoDevices.isNotEmpty()) {
+                EchoSpeakersDropdownRow(
+                    devices = echoDevices,
+                    onSelect = { PlayerPlatform.host.selectConnectOutput(it) },
+                )
             }
             if (cast.supported) CastRow(cast = cast, onClick = onOpenCast)
         }
@@ -296,6 +312,168 @@ private fun WatchRow(watch: WatchOutputUi, onClick: () -> Unit) = RemoteRow(
     active = watch.active,
     onClick = onClick,
 )
+
+/**
+ * Collapsible dropdown for Echo speakers / Stereo Pairs / MRM groups so they
+ * sit behind a single Cast-style row instead of crowding the output drawer.
+ */
+@Composable
+private fun EchoSpeakersDropdownRow(
+    devices: List<ConnectOutputUi>,
+    onSelect: (String) -> Unit,
+) {
+    val haptics = rememberHaptics()
+    var expanded by remember { mutableStateOf(false) }
+    val activeDevice = devices.firstOrNull { it.active }
+    val hasActive = activeDevice != null
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        label = "echoChevron",
+    )
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(ROW_SHAPE)
+                .background(Color.White.copy(alpha = if (hasActive) 0.10f else 0.05f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {
+                    haptics.play(Haptic.Select)
+                    expanded = !expanded
+                }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = if (hasActive) 0.16f else 0.08f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Speaker,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = if (hasActive) 1f else 0.7f),
+                    modifier = Modifier.size(21.dp),
+                )
+            }
+            Spacer(Modifier.width(13.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = activeDevice?.name ?: "Echo Speakers",
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontWeight = if (hasActive) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    color = Color.White.copy(alpha = if (hasActive) 1f else 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = when {
+                        hasActive -> stringResource(Res.string.audio_output_playing)
+                        devices.size == 1 -> devices.first().name
+                        else -> "${devices.size} speakers available"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.55f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .size(20.dp)
+                    .rotate(chevronRotation),
+            )
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.White.copy(alpha = 0.05f)),
+            ) {
+                devices.forEachIndexed { index, device ->
+                    if (index > 0) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 52.dp)
+                                .height(0.5.dp)
+                                .background(Color.White.copy(alpha = 0.10f)),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                haptics.play(Haptic.Select)
+                                onSelect(device.id)
+                                expanded = false
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Speaker,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = if (device.active) 1f else 0.72f),
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = device.name,
+                                style = MaterialTheme.typography.bodyLarge.copy(
+                                    fontWeight = if (device.active) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = Color.White.copy(alpha = if (device.active) 1f else 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (device.active) {
+                                Text(
+                                    text = stringResource(Res.string.audio_output_playing),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White.copy(alpha = 0.55f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (device.active) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /** A PC running BitChord, by its own name, with what it is playing by itself when it is. */
 @Composable
