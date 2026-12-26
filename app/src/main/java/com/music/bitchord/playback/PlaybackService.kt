@@ -2550,10 +2550,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * The stream a Cast receiver can open for [item], or null when there is none
-     * it can: a file on this phone, or a source that needs headers the
-     * receiver cannot send. Runs the same resolver the player's own data source
-     * does, so the receiver is handed the URL the phone would have played.
+     * Resolves an HTTP stream URL and headers for [com.music.bitchord.echo.EchoSpeaker]
+     * to download on the phone and push to the alexaBitchord VPS relay.
      */
     private suspend fun resolveForEcho(item: MediaItem): com.music.bitchord.echo.EchoResolvedAudio? =
         withContext(Dispatchers.IO) {
@@ -2562,14 +2560,24 @@ class PlaybackService : MediaLibraryService() {
             val resolvedSpec = DirectSourceGate.ungated { resolver.resolveDataSpec(DataSpec(uri)) }
             val resolvedUri = resolvedSpec.uri
             if (resolvedUri.scheme == "http" || resolvedUri.scheme == "https") {
+                val urlStr = resolvedUri.toString()
+                val headers = resolvedSpec.httpRequestHeaders.ifEmpty {
+                    StreamResolver.mediaHeadersFor(urlStr)
+                }
                 com.music.bitchord.echo.EchoResolvedAudio(
-                    url = resolvedUri.toString(),
-                    headers = resolvedSpec.httpRequestHeaders,
+                    url = urlStr,
+                    headers = headers,
                     mimeType = CastPlayback.mimeTypeOf(resolvedUri),
                 )
             } else null
         }
 
+    /**
+     * The stream a Cast receiver can open for [item], or null when there is none
+     * it can: a file on this phone, or a source that needs headers the
+     * receiver cannot send. Runs the same resolver the player's own data source
+     * does, so the receiver is handed the URL the phone would have played.
+     */
     private suspend fun resolveForCast(item: MediaItem): CastStream? = withContext(Dispatchers.IO) {
         val uri = item.localConfiguration?.uri ?: return@withContext null
         val resolver = streamResolver ?: return@withContext null
