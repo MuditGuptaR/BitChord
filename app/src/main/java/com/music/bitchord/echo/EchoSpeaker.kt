@@ -2,9 +2,12 @@ package com.music.bitchord.echo
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import android.widget.Toast
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -120,6 +123,24 @@ internal class EchoSpeaker(
     private val directFailedMediaIds = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var directConsecutiveFailures = 0
     @Volatile private var directDisabledForSession = false
+    @Volatile private var cachedTriggerConfig: PhoneTriggerConfig? = null
+    @Volatile private var lastPhoneTriggerElapsed = 0L
+    @Volatile private var phoneCooldownUntilElapsed = 0L
+    @Volatile private var lastToastElapsed = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private data class PhoneTriggerConfig(
+        val deviceId: String,
+        val domain: String,
+        val locale: String,
+        val skillId: String,
+        val customerId: String,
+        val deviceType: String,
+        val deviceSerial: String,
+        val userAgent: String,
+        val csrf: String,
+        val cookieHeader: String,
+    )
 
     override val playWhenReady: Boolean get() = wantsPlay
     override val isPlaying: Boolean get() = active && !loading && relayPlaying
@@ -191,7 +212,8 @@ internal class EchoSpeaker(
 
         scope.launch(Dispatchers.IO) {
             // Pause the previous Echo BEFORE moving target_device_id on the relay
-            runCatching { postJson(cfg, "/api/control/pause", null) }
+            val oldTc = cachedTriggerConfig
+            runCatching { pauseViaPhoneOrRelay(cfg, overrideConfig = oldTc) }
             runCatching {
                 postJson(
                     cfg,
@@ -199,8 +221,10 @@ internal class EchoSpeaker(
                     JSONObject().put("device_id", newDeviceId),
                 )
             }
+            cachedTriggerConfig = null
+            fetchTriggerConfig(cfg, force = true)
             if (wasPlaying && relayId != null && relayQueueIds.contains(relayId)) {
-                val res = postControl(
+                val res = playViaPhoneOrRelay(
                     cfg,
                     "/api/control/play",
                     JSONObject()
@@ -234,10 +258,13 @@ internal class EchoSpeaker(
         disconnectWebSocket()
 
         if (cfg.serverUrl.isNotBlank() && cfg.apiToken.isNotBlank()) {
+            val stopCfg = cfg
+            val snapshotTc = cachedTriggerConfig
             scope.launch(Dispatchers.IO) {
-                runCatching { postJson(cfg, "/api/control/pause", null) }
+                runCatching { pauseViaPhoneOrRelay(stopCfg, overrideConfig = snapshotTc) }
             }
         }
+        cachedTriggerConfig = null
 
         active = false
         loading = false
@@ -274,7 +301,7 @@ internal class EchoSpeaker(
         val knownRelayId = currentItem?.mediaId?.let { mediaToRelayId[it] }
         if (knownRelayId != null && relayQueueIds.contains(knownRelayId) && relayCurrentTrackId == knownRelayId) {
             scope.launch(Dispatchers.IO) {
-                val res = postControl(cfg, "/api/control/play", JSONObject())
+                val res = playViaPhoneOrRelay(cfg, "/api/control/play", JSONObject())
                 handleControlResult(res, cfg)
             }
             onChanged()
@@ -293,7 +320,7 @@ internal class EchoSpeaker(
         statusAtElapsed = SystemClock.elapsedRealtime()
         val cfg = configProvider()
         scope.launch(Dispatchers.IO) {
-            val res = postControl(cfg, "/api/control/pause", null)
+            val res = pauseViaPhoneOrRelay(cfg)
             handleControlResult(res, cfg)
         }
         sink?.onRemotePlaybackChanged()
@@ -309,7 +336,7 @@ internal class EchoSpeaker(
         statusAtElapsed = SystemClock.elapsedRealtime()
         val cfg = configProvider()
         scope.launch(Dispatchers.IO) {
-            val res = postControl(cfg, "/api/control/seek", JSONObject().put("offset_ms", clamped))
+            val res = playViaPhoneOrRelay(cfg, "/api/control/seek", JSONObject().put("offset_ms", clamped))
             handleControlResult(res, cfg)
         }
         sink?.onRemotePlaybackChanged()
@@ -325,7 +352,7 @@ internal class EchoSpeaker(
         val cfg = configProvider()
         volumeJob = scope.launch(Dispatchers.IO) {
             delay(450L)
-            val res = postControl(cfg, "/api/control/volume", JSONObject().put("volume", vol))
+            val res = volumeViaPhoneOrRelay(cfg, vol)
             handleControlResult(res, cfg)
         }
     }
@@ -424,7 +451,7 @@ internal class EchoSpeaker(
                 relayCurrentTrackId = relayId
                 if (play) {
                     val res = withContext(Dispatchers.IO) {
-                        postControl(
+                        playViaPhoneOrRelay(
                             cfg,
                             "/api/control/play",
                             JSONObject()
@@ -1025,11 +1052,230 @@ internal class EchoSpeaker(
             ControlOutcome(ok = false, triggered = false, error = err.message ?: "Request failed")
         }
 
+    // ---- Phone-IP Alexa Triggers (avoids Oracle VPS 429) ----------------------------
+
+    private fun fetchTriggerConfig(cfg: EchoRelayConfig, force: Boolean = false): PhoneTriggerConfig? {
+        val current = cachedTriggerConfig
+        if (!force && current != null && current.deviceId == cfg.deviceId) return current
+        if (cfg.serverUrl.isBlank() || cfg.apiToken.isBlank()) return null
+        return runCatching {
+            val q = if (cfg.deviceId.isNotBlank()) "?device_id=${Uri.encode(cfg.deviceId)}" else ""
+            val req = Request.Builder()
+                .url("${cfg.serverUrl}/api/alexa/trigger-config$q")
+                .header("Authorization", "Bearer ${cfg.apiToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val obj = JSONObject(resp.body.string())
+                val cookiesObj = obj.optJSONObject("cookies") ?: return@runCatching null
+                val cookieParts = buildList {
+                    val keys = cookiesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = cookiesObj.optString(k)
+                        if (k.isNotBlank() && v.isNotBlank()) add("$k=$v")
+                    }
+                }
+                if (cookieParts.isEmpty()) return@runCatching null
+                val tc = PhoneTriggerConfig(
+                    deviceId = cfg.deviceId,
+                    domain = obj.optString("domain", "amazon.in"),
+                    locale = obj.optString("locale", "en-IN"),
+                    skillId = obj.optString("skill_id", ""),
+                    customerId = obj.optString("customer_id", ""),
+                    deviceType = obj.optString("device_type", ""),
+                    deviceSerial = obj.optString("device_serial", ""),
+                    userAgent = obj.optString("user_agent", "Mozilla/5.0"),
+                    csrf = obj.optString("csrf", ""),
+                    cookieHeader = cookieParts.joinToString("; "),
+                )
+                if (tc.skillId.isBlank() || tc.deviceSerial.isBlank() || tc.deviceType.isBlank()) {
+                    null
+                } else {
+                    cachedTriggerConfig = tc
+                    tc
+                }
+            }
+        }.getOrNull()
+    }
+
+    private data class PhoneBehaviorResult(val ok: Boolean, val statusCode: Int, val error: String)
+
+    private fun postPhoneBehavior(
+        tc: PhoneTriggerConfig,
+        opType: String,
+        opPayload: JSONObject,
+    ): PhoneBehaviorResult {
+        val now = SystemClock.elapsedRealtime()
+        if (now < phoneCooldownUntilElapsed) {
+            val left = ((phoneCooldownUntilElapsed - now) / 1000L) + 1L
+            return PhoneBehaviorResult(false, 429, "Alexa rate limit (${left}s left)")
+        }
+        val gap = 1_000L - (now - lastPhoneTriggerElapsed)
+        if (gap > 0L) {
+            runCatching { Thread.sleep(gap) }
+        }
+        val sequence = JSONObject()
+            .put("@type", "com.amazon.alexa.behaviors.model.Sequence")
+            .put(
+                "startNode",
+                JSONObject()
+                    .put("@type", "com.amazon.alexa.behaviors.model.SerialNode")
+                    .put(
+                        "nodesToExecute",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("@type", "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode")
+                                .put("type", opType)
+                                .put("operationPayload", opPayload),
+                        ),
+                    ),
+            )
+        val body = JSONObject()
+            .put("behaviorId", "PREVIEW")
+            .put("sequenceJson", sequence.toString())
+            .put("status", "ENABLED")
+        val reqBuilder = Request.Builder()
+            .url("https://alexa.${tc.domain}/api/behaviors/preview")
+            .header("User-Agent", tc.userAgent)
+            .header("Accept", "application/json, text/plain, */*")
+            .header("Accept-Language", "${tc.locale},en;q=0.9")
+            .header("Origin", "https://alexa.${tc.domain}")
+            .header("Referer", "https://alexa.${tc.domain}/")
+            .header("Cookie", tc.cookieHeader)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+        if (tc.csrf.isNotBlank()) reqBuilder.header("csrf", tc.csrf)
+        lastPhoneTriggerElapsed = SystemClock.elapsedRealtime()
+        return runCatching {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    PhoneBehaviorResult(true, resp.code, "")
+                } else if (resp.code == 429) {
+                    val waitSec = resp.header("Retry-After")?.toLongOrNull()?.coerceIn(10L, 120L) ?: 15L
+                    phoneCooldownUntilElapsed = SystemClock.elapsedRealtime() + waitSec * 1000L
+                    PhoneBehaviorResult(false, 429, "Alexa rate limit (wait ${waitSec}s)")
+                } else {
+                    PhoneBehaviorResult(false, resp.code, "Alexa HTTP ${resp.code}")
+                }
+            }
+        }.getOrElse { err ->
+            PhoneBehaviorResult(false, 0, err.message ?: "Phone Alexa trigger failed")
+        }
+    }
+
+    private fun triggerPhoneSkillLaunch(
+        cfg: EchoRelayConfig,
+        overrideConfig: PhoneTriggerConfig? = null,
+    ): PhoneBehaviorResult? {
+        val tc = overrideConfig ?: fetchTriggerConfig(cfg) ?: return null
+        val payload = JSONObject()
+            .put("locale", tc.locale)
+            .put("customerId", tc.customerId)
+            .put(
+                "targetDevice",
+                JSONObject()
+                    .put("deviceType", tc.deviceType)
+                    .put("deviceSerialNumber", tc.deviceSerial),
+            )
+            .put(
+                "connectionRequest",
+                JSONObject()
+                    .put("uri", "connection://AMAZON.Launch/${tc.skillId}")
+                    .put("input", JSONObject()),
+            )
+        var res = postPhoneBehavior(tc, "Alexa.Operation.SkillConnections.Launch", payload)
+        if (!res.ok && (res.statusCode == 401 || res.statusCode == 403) && overrideConfig == null) {
+            cachedTriggerConfig = null
+            val fresh = fetchTriggerConfig(cfg, force = true) ?: return res
+            res = postPhoneBehavior(fresh, "Alexa.Operation.SkillConnections.Launch", payload)
+        }
+        return res
+    }
+
+    private fun triggerPhoneVolume(cfg: EchoRelayConfig, vol: Int): PhoneBehaviorResult? {
+        val tc = fetchTriggerConfig(cfg) ?: return null
+        val payload = JSONObject()
+            .put("deviceType", tc.deviceType)
+            .put("deviceSerialNumber", tc.deviceSerial)
+            .put("locale", tc.locale)
+            .put("customerId", tc.customerId)
+            .put("value", vol)
+        return postPhoneBehavior(tc, "Alexa.DeviceControls.Volume", payload)
+    }
+
+    private fun playViaPhoneOrRelay(cfg: EchoRelayConfig, path: String, body: JSONObject): ControlOutcome {
+        val tc = fetchTriggerConfig(cfg)
+        if (tc != null) {
+            val relayBody = JSONObject(body.toString()).put("skip_alexa", true)
+            val relayRes = postControl(cfg, path, relayBody)
+            if (!relayRes.ok) return relayRes
+            val phoneRes = triggerPhoneSkillLaunch(cfg)
+            if (phoneRes != null && phoneRes.ok) return ControlOutcome(ok = true, triggered = true, error = "")
+            if (phoneRes != null && phoneRes.statusCode == 429) {
+                relayPlaying = false
+                wantsPlay = false
+                mainHandler.post {
+                    sink?.onRemotePlaybackChanged()
+                    onChanged()
+                }
+                return ControlOutcome(ok = true, triggered = false, error = phoneRes.error)
+            }
+            Log.w(TAG, "phone trigger failed (${phoneRes?.error}); falling back to relay")
+        }
+        return postControl(cfg, path, body)
+    }
+
+    private fun pauseViaPhoneOrRelay(
+        cfg: EchoRelayConfig,
+        overrideConfig: PhoneTriggerConfig? = null,
+    ): ControlOutcome {
+        val tc = overrideConfig ?: fetchTriggerConfig(cfg)
+        if (tc != null) {
+            val relayRes = postControl(cfg, "/api/control/pause", JSONObject().put("skip_alexa", true))
+            if (!relayRes.ok) return relayRes
+            val phoneRes = triggerPhoneSkillLaunch(cfg, overrideConfig = overrideConfig)
+            if (phoneRes != null && phoneRes.ok) return ControlOutcome(ok = true, triggered = true, error = "")
+            if (phoneRes != null && phoneRes.statusCode == 429) {
+                return ControlOutcome(ok = true, triggered = false, error = phoneRes.error)
+            }
+            Log.w(TAG, "phone pause failed (${phoneRes?.error}); falling back to relay")
+        }
+        return postControl(cfg, "/api/control/pause", null)
+    }
+
+    private fun volumeViaPhoneOrRelay(cfg: EchoRelayConfig, vol: Int): ControlOutcome {
+        val tc = fetchTriggerConfig(cfg)
+        if (tc != null) {
+            val relayRes = postControl(
+                cfg,
+                "/api/control/volume",
+                JSONObject().put("volume", vol).put("skip_alexa", true),
+            )
+            if (!relayRes.ok) return relayRes
+            val phoneRes = triggerPhoneVolume(cfg, vol)
+            if (phoneRes != null && phoneRes.ok) return ControlOutcome(ok = true, triggered = true, error = "")
+            if (phoneRes != null && phoneRes.statusCode == 429) {
+                return ControlOutcome(ok = true, triggered = false, error = phoneRes.error)
+            }
+        }
+        return postControl(cfg, "/api/control/volume", JSONObject().put("volume", vol))
+    }
+
+    private fun showToast(msg: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastToastElapsed < 3_000L) return
+        lastToastElapsed = now
+        mainHandler.post { Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+    }
+
     private fun handleControlResult(res: ControlOutcome, cfg: EchoRelayConfig) {
         if (!res.ok) {
             onStatus("Relay error: ${res.error}")
+            showToast("Relay error: ${res.error}")
         } else if (!res.triggered && res.error.isNotBlank()) {
             onStatus(res.error)
+            showToast(res.error)
         } else {
             onStatus("Playing on ${cfg.deviceName}")
         }
